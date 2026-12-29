@@ -32,6 +32,14 @@ function generateLicenseKey() {
   return `GH-${segment()}-${segment()}-${segment()}-${segment()}`;
 }
 
+function normalizeLicenseKey(key) {
+  return String(key || "").trim().toUpperCase().replace(/O/g, "0").replace(/I/g, "1");
+}
+
+function isLicenseKeyFormat(key) {
+  return /^GH-[A-F0-9]{8}(?:-[A-F0-9]{8}){3}$/.test(key);
+}
+
 app.post("/stripe/webhook", express.raw({ type: "application/json" }), async (request, response) => {
   if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET) {
     return response.status(503).json({ error: "Stripe is not configured" });
@@ -102,8 +110,8 @@ app.post("/checkout", async (request, response) => {
           currency: "usd",
           unit_amount: 1299,
           product_data: {
-            name: "GrowHub",
-            description: "Full GrowHub license for one device"
+            name: "GrowHub Planner",
+            description: "Full GrowHub Planner license for one device"
           }
         },
         quantity: 1
@@ -130,10 +138,10 @@ app.get("/license/by-session/:sessionId", async (request, response) => {
 });
 
 app.post("/license/activate", async (request, response) => {
-  const licenseKey = String(request.body?.license_key || "").trim().toUpperCase();
+  const licenseKey = normalizeLicenseKey(request.body?.license_key);
   const installationId = String(request.body?.installation_id || "").trim();
 
-  if (!/^GH-[A-F0-9]{8}(?:-[A-F0-9]{8}){3}$/.test(licenseKey) || !installationId) {
+  if (!isLicenseKeyFormat(licenseKey) || !installationId) {
     return response.status(400).json({ active: false, error: "Invalid activation request" });
   }
 
@@ -149,6 +157,17 @@ app.post("/license/activate", async (request, response) => {
   if (license.revoked_at) {
     return response.status(403).json({ active: false, error: "License has been revoked" });
   }
+  if (license.installation_id && license.installation_id !== installationId &&
+      !/^android-|^ios-/.test(license.installation_id) &&
+      /^android-|^ios-/.test(installationId)) {
+    await database.query(
+      `UPDATE licenses
+       SET installation_id = $1, activated_at = COALESCE(activated_at, NOW())
+       WHERE key = $2`,
+      [installationId, licenseKey]
+    );
+    return response.json({ active: true, migrated: true });
+  }
   if (license.installation_id && license.installation_id !== installationId) {
     return response.status(409).json({ active: false, error: "License is already activated on another device" });
   }
@@ -163,7 +182,7 @@ app.post("/license/activate", async (request, response) => {
 });
 
 app.post("/license/verify", async (request, response) => {
-  const licenseKey = String(request.body?.license_key || "").trim().toUpperCase();
+  const licenseKey = normalizeLicenseKey(request.body?.license_key);
   const installationId = String(request.body?.installation_id || "").trim();
   const result = await database.query(
     "SELECT installation_id, revoked_at FROM licenses WHERE key = $1",
@@ -175,6 +194,32 @@ app.post("/license/verify", async (request, response) => {
   const license = result.rows[0];
   const active = !license.revoked_at && license.installation_id === installationId;
   response.status(active ? 200 : 403).json({ active });
+});
+
+app.post("/license/reset", async (request, response) => {
+  const resetSecret = process.env.LICENSE_RESET_SECRET;
+  const suppliedSecret = String(request.get("x-license-reset-secret") || "");
+  if (!resetSecret || suppliedSecret !== resetSecret) {
+    return response.status(401).json({ reset: false, error: "Unauthorized" });
+  }
+
+  const licenseKey = normalizeLicenseKey(request.body?.license_key);
+  if (!isLicenseKeyFormat(licenseKey)) {
+    return response.status(400).json({ reset: false, error: "Invalid license key" });
+  }
+
+  const result = await database.query(
+    `UPDATE licenses
+     SET installation_id = NULL, activated_at = NULL
+     WHERE key = $1
+     RETURNING key`,
+    [licenseKey]
+  );
+  if (result.rowCount === 0) {
+    return response.status(404).json({ reset: false, error: "License key not found" });
+  }
+
+  response.json({ reset: true });
 });
 
 initializeDatabase()
